@@ -2,7 +2,9 @@ package connector
 
 import (
 	"context"
-	"fmt"
+	"errors"
+	"math/rand/v2"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,306 +20,435 @@ import (
 	"github.com/bostrot/mautrix-kleinanzeigen/pkg/kleinanzeigen"
 )
 
-// KleinanzeigenClient implements bridgev2.NetworkAPI for a single Kleinanzeigen user login.
-type KleinanzeigenClient struct {
-	UserLogin *bridgev2.UserLogin
-	UserID    string
-	Username  string
-	// Auth holds the Bearer token or cookie string used for API calls.
-	Auth string
+// pageSize is how many conversations one inbox request asks for.
+const pageSize = 50
 
-	mu     sync.RWMutex
-	poller *kleinanzeigen.PollingClient
+// KleinanzeigenClient is one signed-in Kleinanzeigen account.
+type KleinanzeigenClient struct {
+	Main      *KleinanzeigenConnector
+	UserLogin *bridgev2.UserLogin
+
+	session *kleinanzeigen.Session
+
+	stopMu sync.Mutex
+	stop   context.CancelFunc
 	done   chan struct{}
 
-	// convOtherParty caches the remote party per conversation (for ghost creation).
-	convOtherParty map[string]*kleinanzeigen.ConvUser
+	mu sync.Mutex
+	// lastSeen is the newest activity per conversation the poller handled.
+	lastSeen map[string]time.Time
+	// convs caches the latest list entry of each conversation (room info).
+	convs map[string]*kleinanzeigen.Conversation
+	// convLocks serialises sending and polling within a conversation, so a
+	// message sent from Matrix is in the database before the poller sees it.
+	convLocks map[string]*sync.Mutex
 }
 
-// compile-time interface checks
 var (
-	_ bridgev2.NetworkAPI            = (*KleinanzeigenClient)(nil)
-	_ bridgev2.BackfillingNetworkAPI = (*KleinanzeigenClient)(nil)
+	_ bridgev2.NetworkAPI                    = (*KleinanzeigenClient)(nil)
+	_ bridgev2.BackfillingNetworkAPI         = (*KleinanzeigenClient)(nil)
+	_ bridgev2.ReadReceiptHandlingNetworkAPI = (*KleinanzeigenClient)(nil)
 )
 
-// --------------------------------------------------------------------------
-// Lifecycle
-// --------------------------------------------------------------------------
-
-func (c *KleinanzeigenClient) Connect(ctx context.Context) {
-	c.done = make(chan struct{})
-	c.convOtherParty = make(map[string]*kleinanzeigen.ConvUser)
-	go c.connectLoop()
+func newClient(main *KleinanzeigenConnector, login *bridgev2.UserLogin, cookies map[string]string) *KleinanzeigenClient {
+	c := &KleinanzeigenClient{
+		Main:      main,
+		UserLogin: login,
+		lastSeen:  make(map[string]time.Time),
+		convs:     make(map[string]*kleinanzeigen.Conversation),
+		convLocks: make(map[string]*sync.Mutex),
+	}
+	if cookies != nil {
+		c.session = kleinanzeigen.NewSession(cookies)
+		c.wireSession()
+	}
+	return c
 }
 
-func (c *KleinanzeigenClient) connectLoop() {
-	backoff := 10 * time.Second
-	for {
-		poller := kleinanzeigen.NewPollingClient(c.Auth, c.UserID)
-		if c.UserLogin != nil && c.UserLogin.Bridge != nil {
-			if conn, ok := c.UserLogin.Bridge.Network.(*KleinanzeigenConnector); ok && conn.Config != nil && conn.Config.PollIntervalSeconds > 0 {
-				poller.Interval = time.Duration(conn.Config.PollIntervalSeconds) * time.Second
-			}
-		}
-		if err := poller.Start(); err != nil {
-			c.UserLogin.BridgeState.Send(status.BridgeState{
-				StateEvent: status.StateUnknownError,
-				Error:      "kaz-connect-failed",
-				Message:    err.Error(),
-			})
-		} else {
-			c.mu.Lock()
-			c.poller = poller
-			c.mu.Unlock()
-			c.processEvents()
-			backoff = 10 * time.Second
-		}
-
-		select {
-		case <-c.done:
-			return
-		case <-time.After(backoff):
-			if backoff < 5*time.Minute {
-				backoff *= 2
-			}
+// wireSession persists cookies the website rotates.
+func (c *KleinanzeigenClient) wireSession() {
+	c.session.OnCookiesChanged = func(cookies map[string]string) {
+		meta := c.UserLogin.Metadata.(*UserLoginMetadata)
+		meta.Cookies = cookies
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := c.UserLogin.Save(ctx); err != nil {
+			c.UserLogin.Log.Err(err).Msg("Failed to save rotated session cookies")
 		}
 	}
 }
 
-func (c *KleinanzeigenClient) Disconnect() {
+func (c *KleinanzeigenClient) config() *Config {
+	if c.Main != nil && c.Main.Config != nil {
+		return c.Main.Config
+	}
+	cfg := &Config{}
+	_ = cfg.parse()
+	return cfg
+}
+
+func (c *KleinanzeigenClient) selfID() string {
+	if id := c.session.UserID(); id != "" {
+		return id
+	}
+	return string(c.UserLogin.ID)
+}
+
+func (c *KleinanzeigenClient) portalKey(convID string) networkid.PortalKey {
+	return networkid.PortalKey{ID: networkid.PortalID(convID), Receiver: c.UserLogin.ID}
+}
+
+func (c *KleinanzeigenClient) convLock(convID string) *sync.Mutex {
 	c.mu.Lock()
-	poller := c.poller
-	c.poller = nil
-	done := c.done
-	c.mu.Unlock()
-
-	if poller != nil {
-		poller.Close()
+	defer c.mu.Unlock()
+	l, ok := c.convLocks[convID]
+	if !ok {
+		l = &sync.Mutex{}
+		c.convLocks[convID] = l
 	}
-	if done != nil {
-		select {
-		case <-done:
-		default:
-			close(done)
-		}
+	return l
+}
+
+// Connect starts the poller.
+func (c *KleinanzeigenClient) Connect(ctx context.Context) {
+	if c.session == nil {
+		c.UserLogin.BridgeState.Send(status.BridgeState{StateEvent: status.StateBadCredentials, Error: "kaz-no-session", Message: "Not signed in"})
+		return
+	}
+	c.stopMu.Lock()
+	defer c.stopMu.Unlock()
+	if c.stop != nil {
+		return
+	}
+	runCtx, cancel := context.WithCancel(c.UserLogin.Log.WithContext(context.Background()))
+	c.stop = cancel
+	c.done = make(chan struct{})
+	go c.run(runCtx, c.done)
+}
+
+// Disconnect stops the poller and waits for it.
+func (c *KleinanzeigenClient) Disconnect() {
+	c.stopMu.Lock()
+	stop, done := c.stop, c.done
+	c.stop, c.done = nil, nil
+	c.stopMu.Unlock()
+	if stop != nil {
+		stop()
+		<-done
 	}
 }
 
-// IsLoggedIn returns true when we have auth credentials.
 func (c *KleinanzeigenClient) IsLoggedIn() bool {
-	return c.Auth != ""
+	return c.session != nil
 }
 
-// LogoutRemote revokes session credentials (best-effort).
+// LogoutRemote stops bridging. The website session stays valid in other
+// browsers; the bridge simply forgets its copy.
 func (c *KleinanzeigenClient) LogoutRemote(_ context.Context) {
 	c.Disconnect()
 }
 
 func (c *KleinanzeigenClient) IsThisUser(_ context.Context, userID networkid.UserID) bool {
-	return string(userID) == c.UserID
+	return string(userID) == c.selfID()
 }
 
-// GetChatInfo is implemented in info.go.
-
-func (c *KleinanzeigenClient) GetUserInfo(_ context.Context, ghost *bridgev2.Ghost) (*bridgev2.UserInfo, error) {
-	c.mu.RLock()
-	party := c.convOtherParty[string(ghost.ID)]
-	c.mu.RUnlock()
-
-	if party == nil {
-		return &bridgev2.UserInfo{}, nil
-	}
-
-	name := party.AccountName
-	avatarURL := party.AvatarURL
-
-	info := &bridgev2.UserInfo{
-		Name: &name,
-	}
-	if avatarURL != "" {
-		info.Avatar = &bridgev2.Avatar{
-			ID: networkid.AvatarID(avatarURL),
-			Get: func(ctx context.Context) ([]byte, error) {
-				return fetchImage(ctx, avatarURL, "")
-			},
-		}
-	}
-	return info, nil
-}
-
-// --------------------------------------------------------------------------
-// processEvents drives the event loop until the poller stops.
-// --------------------------------------------------------------------------
-
-func (c *KleinanzeigenClient) processEvents() {
-	c.mu.RLock()
-	poller := c.poller
-	c.mu.RUnlock()
-	if poller == nil {
-		return
-	}
-
-	for raw := range poller.Events {
-		switch evt := raw.(type) {
-		case *kleinanzeigen.ConnectedEvent:
-			c.UserLogin.BridgeState.Send(status.BridgeState{
-				StateEvent: status.StateConnected,
-			})
-
-		case *kleinanzeigen.NewConversationEvent:
-			c.handleConversation(&evt.Conversation)
-
-		case *kleinanzeigen.NewMessageEvent:
-			// Update cached other-party info.
-			if evt.OtherParty != nil {
-				c.mu.Lock()
-				c.convOtherParty[evt.ConversationID] = evt.OtherParty
-				c.mu.Unlock()
+func (c *KleinanzeigenClient) run(ctx context.Context, done chan struct{}) {
+	defer close(done)
+	log := zerolog.Ctx(ctx)
+	cfg := c.config()
+	c.UserLogin.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnecting})
+	wait := cfg.pollInterval
+	initial := true
+	connected := false
+	for {
+		err := c.poll(ctx, initial)
+		switch {
+		case ctx.Err() != nil:
+			return
+		case err == nil:
+			initial = false
+			wait = cfg.pollInterval
+			if !connected {
+				connected = true
+				c.UserLogin.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnected})
 			}
-			c.handleIncomingMessage(evt)
+		case errors.Is(err, kleinanzeigen.ErrLoggedOut):
+			log.Warn().Err(err).Msg("Kleinanzeigen session ended")
+			c.UserLogin.BridgeState.Send(status.BridgeState{
+				StateEvent: status.StateBadCredentials,
+				Error:      "kaz-logged-out",
+				Message:    "The Kleinanzeigen session ended, please sign in again",
+			})
+			return
+		default:
+			wait = min(wait*2, cfg.maxBackoff)
+			log.Warn().Err(err).Dur("retry_in", wait).Msg("Polling Kleinanzeigen failed")
+			connected = false
+			c.UserLogin.BridgeState.Send(status.BridgeState{
+				StateEvent: status.StateTransientDisconnect,
+				Error:      "kaz-poll-failed",
+				Message:    err.Error(),
+			})
+		}
+		// A little jitter keeps several logins from polling in lockstep.
+		jitter := time.Duration(rand.Int64N(int64(wait/10) + 1))
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait + jitter):
 		}
 	}
+}
 
-	c.UserLogin.BridgeState.Send(status.BridgeState{
-		StateEvent: status.StateUnknownError,
-		Error:      "kaz-disconnected",
-		Message:    "Polling loop stopped",
+// poll reads the inbox and hands new conversations and messages to the
+// bridge. The first poll after connecting syncs every conversation: rooms
+// are created for the newest ones and bridgev2 backfills what was missed
+// while the bridge was down.
+func (c *KleinanzeigenClient) poll(ctx context.Context, initial bool) error {
+	cfg := c.config()
+	limit := cfg.ConversationLimit
+	for page := 0; ; page++ {
+		list, err := c.session.ListConversations(ctx, page, pageSize)
+		if err != nil {
+			return err
+		}
+		allChanged := true
+		for i := range list.Conversations {
+			conv := &list.Conversations[i]
+			index := page*pageSize + i
+			changed, err := c.handleConversation(ctx, conv, initial, limit <= 0 || index < limit)
+			if err != nil {
+				return err
+			}
+			allChanged = allChanged && changed
+		}
+		// The inbox is sorted by activity: once a page has an unchanged
+		// conversation, the later pages are unchanged too.
+		if len(list.Conversations) < pageSize || (!initial && !allChanged) {
+			return nil
+		}
+	}
+}
+
+// handleConversation processes one inbox entry and reports whether it had
+// news.
+func (c *KleinanzeigenClient) handleConversation(ctx context.Context, conv *kleinanzeigen.Conversation, initial, createPortal bool) (bool, error) {
+	activity := conv.LastActivity()
+	c.mu.Lock()
+	seen, known := c.lastSeen[conv.ID]
+	prev := c.convs[conv.ID]
+	c.convs[conv.ID] = conv
+	c.mu.Unlock()
+
+	switch {
+	case initial || !known:
+		// Unknown to this run: let bridgev2 sync the room and backfill
+		// anything newer than what the database has.
+		c.queueResync(conv, createPortal || !initial, activity)
+		c.setLastSeen(conv.ID, activity)
+		return true, nil
+	case activity.After(seen):
+		if prev != nil && roomInfoChanged(prev, conv) {
+			c.queueResync(conv, false, time.Time{})
+		}
+		return true, c.syncMessages(ctx, conv.ID, seen)
+	default:
+		if prev != nil && roomInfoChanged(prev, conv) {
+			c.queueResync(conv, false, time.Time{})
+		}
+		return false, nil
+	}
+}
+
+func (c *KleinanzeigenClient) setLastSeen(convID string, t time.Time) {
+	c.mu.Lock()
+	if t.After(c.lastSeen[convID]) {
+		c.lastSeen[convID] = t
+	} else if _, ok := c.lastSeen[convID]; !ok {
+		c.lastSeen[convID] = t
+	}
+	c.mu.Unlock()
+}
+
+// syncMessages queues the messages of a conversation that are newer than
+// since. bridgev2 drops IDs it already has, such as messages sent from Matrix.
+func (c *KleinanzeigenClient) syncMessages(ctx context.Context, convID string, since time.Time) error {
+	lock := c.convLock(convID)
+	lock.Lock()
+	defer lock.Unlock()
+	detail, err := c.session.GetConversation(ctx, convID)
+	if err != nil {
+		return err
+	}
+	newest := since
+	for i := range detail.Messages {
+		msg := &detail.Messages[i]
+		ts := msg.Time()
+		if !ts.After(since) {
+			continue
+		}
+		if ts.After(newest) {
+			newest = ts
+		}
+		if !bridgeable(msg) {
+			continue
+		}
+		c.queueMessage(detail, msg)
+	}
+	c.setLastSeen(convID, newest)
+	return nil
+}
+
+func (c *KleinanzeigenClient) queueMessage(conv *kleinanzeigen.Conversation, msg *kleinanzeigen.Message) {
+	data := &remoteMessage{conv: conv, msg: msg}
+	c.UserLogin.QueueRemoteEvent(&simplevent.Message[*remoteMessage]{
+		EventMeta: simplevent.EventMeta{
+			Type:         bridgev2.RemoteEventMessage,
+			PortalKey:    c.portalKey(conv.ID),
+			Sender:       c.sender(conv, msg),
+			Timestamp:    msg.Time(),
+			CreatePortal: true,
+			LogContext: func(z zerolog.Context) zerolog.Context {
+				return z.Str("conversation_id", conv.ID).Str("message_id", msg.MessageID)
+			},
+		},
+		Data:               data,
+		ID:                 networkid.MessageID(msg.MessageID),
+		ConvertMessageFunc: c.convertMessage,
 	})
 }
 
-// --------------------------------------------------------------------------
-// handleConversation → ChatResync
-// --------------------------------------------------------------------------
-
-func (c *KleinanzeigenClient) handleConversation(conv *kleinanzeigen.Conversation) {
-	if conv.OtherParty != nil {
-		c.mu.Lock()
-		if c.convOtherParty == nil {
-			c.convOtherParty = make(map[string]*kleinanzeigen.ConvUser)
-		}
-		c.convOtherParty[conv.ID] = conv.OtherParty
-		c.mu.Unlock()
-	}
-
-	roomType := database.RoomTypeDM
-	convName := conv.AdTitle
-	if conv.OtherParty != nil && conv.OtherParty.AccountName != "" {
-		convName = conv.OtherParty.AccountName + " – " + conv.AdTitle
-	}
-	n := convName
-
-	memberMap := make(bridgev2.ChatMemberMap)
-	memberMap[networkid.UserID(c.UserID)] = bridgev2.ChatMember{
-		EventSender: bridgev2.EventSender{
-			Sender:      networkid.UserID(c.UserID),
-			IsFromMe:    true,
-			SenderLogin: c.UserLogin.ID,
-		},
-		Membership: event.MembershipJoin,
-	}
-	var otherUserID networkid.UserID
-	if conv.OtherParty != nil {
-		otherUserID = networkid.UserID(conv.OtherParty.ID)
-		memberMap[networkid.UserID(conv.OtherParty.ID)] = bridgev2.ChatMember{
-			EventSender: bridgev2.EventSender{Sender: networkid.UserID(conv.OtherParty.ID)},
-			Membership:  event.MembershipJoin,
-		}
-	}
-
+func (c *KleinanzeigenClient) queueResync(conv *kleinanzeigen.Conversation, createPortal bool, latest time.Time) {
 	c.UserLogin.QueueRemoteEvent(&simplevent.ChatResync{
 		EventMeta: simplevent.EventMeta{
 			Type:         bridgev2.RemoteEventChatResync,
-			CreatePortal: true,
-			PortalKey:    networkid.PortalKey{ID: networkid.PortalID(conv.ID), Receiver: c.UserLogin.ID},
-			LogContext:   func(z zerolog.Context) zerolog.Context { return z },
-		},
-		ChatInfo: &bridgev2.ChatInfo{
-			Name: &n,
-			Type: &roomType,
-			Members: &bridgev2.ChatMemberList{
-				IsFull:      true,
-				MemberMap:   memberMap,
-				OtherUserID: otherUserID,
+			PortalKey:    c.portalKey(conv.ID),
+			CreatePortal: createPortal,
+			LogContext: func(z zerolog.Context) zerolog.Context {
+				return z.Str("conversation_id", conv.ID)
 			},
-			CanBackfill: true,
 		},
-		CheckNeedsBackfillFunc: func(_ context.Context, _ *database.Message) (bool, error) {
-			return true, nil
-		},
+		ChatInfo:        c.chatInfo(conv),
+		LatestMessageTS: latest,
 	})
 }
 
-// --------------------------------------------------------------------------
-// handleIncomingMessage → RemoteEventMessage
-// --------------------------------------------------------------------------
-
-func (c *KleinanzeigenClient) handleIncomingMessage(evt *kleinanzeigen.NewMessageEvent) {
-	msg := &evt.Message
-	isFromMe := msg.IsFromMe(c.UserID)
-	msgID := msg.EffectiveID()
-	if msgID == "" {
-		return
+// sender maps a message author to a bridge sender. Kleinanzeigen's own
+// notices (payment and shipping) come from the bridge bot.
+func (c *KleinanzeigenClient) sender(conv *kleinanzeigen.Conversation, msg *kleinanzeigen.Message) bridgev2.EventSender {
+	if msg.Type == kleinanzeigen.MessageTypePaymentAndShiping {
+		return bridgev2.EventSender{}
 	}
-
-	sender := bridgev2.EventSender{
-		Sender:   networkid.UserID(msg.SenderID),
-		IsFromMe: isFromMe,
+	if msg.IsFromMe(c.selfID()) {
+		return bridgev2.EventSender{IsFromMe: true, SenderLogin: c.UserLogin.ID, Sender: networkid.UserID(c.selfID())}
 	}
-	if sender.Sender == "" {
-		if isFromMe {
-			sender.Sender = networkid.UserID(c.UserID)
-		} else if evt.OtherParty != nil {
-			sender.Sender = networkid.UserID(evt.OtherParty.ID)
+	otherID, _ := conv.Counterpart()
+	return bridgev2.EventSender{Sender: networkid.UserID(otherID)}
+}
+
+// roomInfoChanged reports whether anything shown in the room name, topic or
+// avatar changed.
+func roomInfoChanged(a, b *kleinanzeigen.Conversation) bool {
+	_, an := a.Counterpart()
+	_, bn := b.Counterpart()
+	return a.AdTitle != b.AdTitle || a.AdStatus != b.AdStatus || a.Price() != b.Price() ||
+		a.AdImage != b.AdImage || an != bn
+}
+
+// chatInfo describes a conversation's room: named after the other person and
+// the ad, with the ad's title, price, status and link as topic and its
+// picture as avatar.
+func (c *KleinanzeigenClient) chatInfo(conv *kleinanzeigen.Conversation) *bridgev2.ChatInfo {
+	otherID, otherName := conv.Counterpart()
+	selfID := c.selfID()
+	name := conv.AdTitle
+	if otherName != "" {
+		name = otherName + " · " + conv.AdTitle
+	}
+	topic := roomTopic(conv)
+	roomType := database.RoomTypeDM
+	info := &bridgev2.ChatInfo{
+		Name:  &name,
+		Topic: &topic,
+		Type:  &roomType,
+		Members: &bridgev2.ChatMemberList{
+			IsFull:      true,
+			OtherUserID: networkid.UserID(otherID),
+			MemberMap: bridgev2.ChatMemberMap{
+				networkid.UserID(selfID): {
+					EventSender: bridgev2.EventSender{IsFromMe: true, SenderLogin: c.UserLogin.ID, Sender: networkid.UserID(selfID)},
+					Membership:  event.MembershipJoin,
+				},
+				networkid.UserID(otherID): {
+					EventSender: bridgev2.EventSender{Sender: networkid.UserID(otherID)},
+					Membership:  event.MembershipJoin,
+					UserInfo:    &bridgev2.UserInfo{Name: &otherName},
+				},
+			},
+		},
+		CanBackfill:                true,
+		ExcludeChangesFromTimeline: true,
+	}
+	if img := conv.AdImageURL(); img != "" {
+		info.Avatar = &bridgev2.Avatar{
+			ID: networkid.AvatarID(img),
+			Get: func(ctx context.Context) ([]byte, error) {
+				return c.session.FetchPublic(ctx, img)
+			},
 		}
 	}
-	if isFromMe {
-		sender.SenderLogin = c.UserLogin.ID
+	return info
+}
+
+func roomTopic(conv *kleinanzeigen.Conversation) string {
+	parts := []string{conv.AdTitle}
+	if p := conv.Price(); p != "" {
+		parts = append(parts, p)
 	}
-
-	var parts []*bridgev2.ConvertedMessagePart
-	parts = convertMessage(msg)
-
-	c.UserLogin.QueueRemoteEvent(&simplevent.Message[*bridgev2.ConvertedMessage]{
-		EventMeta: simplevent.EventMeta{
-			Type:      bridgev2.RemoteEventMessage,
-			PortalKey: networkid.PortalKey{ID: networkid.PortalID(evt.ConversationID), Receiver: c.UserLogin.ID},
-			Sender:    sender,
-			Timestamp: msg.Timestamp(),
-			LogContext: func(z zerolog.Context) zerolog.Context {
-				return z.Str("remote_message_id", msgID)
-			},
-		},
-		Data: &bridgev2.ConvertedMessage{
-			Parts: parts,
-		},
-		ID: networkid.MessageID(msgID),
-	})
-}
-
-// --------------------------------------------------------------------------
-// kazLogin / kazGetSelf wrappers
-// --------------------------------------------------------------------------
-
-func kazLogin(email, password string) (userID, token string, err error) {
-	return kleinanzeigen.Login(email, password)
-}
-
-func kazLoginAuth0(email, password string) (userID, token string, err error) {
-	// Use Playwright browser login - proven to work with email/password
-	// The Playwright login successfully authenticates and returns cookies
-	authCookie, err := kleinanzeigen.LoginWithPlaywright(email, password)
-	if err != nil {
-		return "", "", fmt.Errorf("playwright login failed: %w", err)
+	switch conv.AdStatus {
+	case "", "ACTIVE":
+	case "DELETED":
+		parts = append(parts, "Anzeige gelöscht")
+	case "PAUSED":
+		parts = append(parts, "Anzeige pausiert")
+	default:
+		parts = append(parts, strings.ToLower(conv.AdStatus))
 	}
-
-	// NOTE: The extracted cookies don't contain the httpOnly auth cookie needed for API calls.
-	// However, the Playwright browser WAS successfully authenticated (redirected to search page).
-	// For now, we'll use a synthetic user ID based on email and the auth cookie as the token.
-	// The email is verified through the browser authentication process.
-	userID = email // Use email as user ID until we can call GetSelf
-	return userID, authCookie, nil
+	if u := conv.AdURL(); u != "" {
+		parts = append(parts, u)
+	}
+	return strings.Join(parts, " · ")
 }
 
-func kazGetSelf(auth string) (*kleinanzeigen.SelfUser, error) {
-	return kleinanzeigen.GetSelf(auth)
+// GetChatInfo is called when bridgev2 creates or refreshes a room.
+func (c *KleinanzeigenClient) GetChatInfo(ctx context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
+	convID := string(portal.ID)
+	c.mu.Lock()
+	conv := c.convs[convID]
+	c.mu.Unlock()
+	if conv == nil {
+		detail, err := c.session.GetConversation(ctx, convID)
+		if err != nil {
+			return nil, err
+		}
+		detail.Messages = nil
+		conv = detail
+	}
+	return c.chatInfo(conv), nil
+}
+
+// GetUserInfo names a Kleinanzeigen user. Names come from the conversations;
+// there is no profile picture in the messagebox.
+func (c *KleinanzeigenClient) GetUserInfo(_ context.Context, ghost *bridgev2.Ghost) (*bridgev2.UserInfo, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, conv := range c.convs {
+		if id, name := conv.Counterpart(); id == string(ghost.ID) && name != "" {
+			return &bridgev2.UserInfo{Name: &name}, nil
+		}
+		if id, name := conv.Self(); id == string(ghost.ID) && name != "" {
+			return &bridgev2.UserInfo{Name: &name}, nil
+		}
+	}
+	return nil, nil
 }

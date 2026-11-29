@@ -1,3 +1,16 @@
+# The network section of the bridge config. The full config is generated with
+# ./mautrix-kleinanzeigen -e (see README).
 network:
-    # How often (in seconds) to poll Kleinanzeigen for new messages.
-    poll_interval_seconds: 10
+    # How often to check Kleinanzeigen for new messages and conversations.
+    poll_interval: 15s
+    # After errors the bridge waits longer between checks, up to this.
+    max_backoff: 5m
+    # How many of the newest conversations get a room right after login.
+    # Older conversations get one when a new message arrives. 0 = all.
+    conversation_limit: 30
+    # Limit what the bridge may write to Kleinanzeigen (messages, read markers)
+    # to these conversations: conversation IDs, user IDs or names of the other
+    # person. Empty = every conversation. Useful while testing.
+    send_allowlist: []
+    # MXC URI of the Kleinanzeigen icon, shown as the network icon.
+    network_icon:

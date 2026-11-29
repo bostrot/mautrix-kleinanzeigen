@@ -1,0 +1,6 @@
+.git
+logs/
+*.db*
+config.yaml
+registration.yaml
+coverage.out

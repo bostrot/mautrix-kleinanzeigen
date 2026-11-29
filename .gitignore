@@ -1,0 +1,8 @@
+/tmp/
+logs/
+*.db
+*.db-shm
+*.db-wal
+config.yaml
+registration.yaml
+coverage.out

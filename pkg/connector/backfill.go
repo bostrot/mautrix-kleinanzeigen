@@ -46,12 +46,7 @@ func (c *KleinanzeigenClient) FetchMessages(ctx context.Context, params bridgev2
 			Timestamp:        m.Time(),
 		})
 	}
-	c.mu.Lock()
-	if _, ok := c.convs[convID]; !ok {
-		conv.Messages = nil
-		c.convs[convID] = conv
-	}
-	c.mu.Unlock()
+	c.rememberDetail(conv)
 	return &bridgev2.FetchMessagesResponse{
 		Messages: out,
 		HasMore:  hasMore,

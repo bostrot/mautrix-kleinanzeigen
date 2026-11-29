@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -42,6 +43,8 @@ type KleinanzeigenClient struct {
 	// convLocks serialises sending and polling within a conversation, so a
 	// message sent from Matrix is in the database before the poller sees it.
 	convLocks map[string]*sync.Mutex
+	// detailSeen marks conversations fetched in full, whose price is known.
+	detailSeen map[string]bool
 }
 
 var (
@@ -52,11 +55,12 @@ var (
 
 func newClient(main *KleinanzeigenConnector, login *bridgev2.UserLogin, cookies map[string]string) *KleinanzeigenClient {
 	c := &KleinanzeigenClient{
-		Main:      main,
-		UserLogin: login,
-		lastSeen:  make(map[string]time.Time),
-		convs:     make(map[string]*kleinanzeigen.Conversation),
-		convLocks: make(map[string]*sync.Mutex),
+		Main:       main,
+		UserLogin:  login,
+		lastSeen:   make(map[string]time.Time),
+		convs:      make(map[string]*kleinanzeigen.Conversation),
+		convLocks:  make(map[string]*sync.Mutex),
+		detailSeen: make(map[string]bool),
 	}
 	if cookies != nil {
 		c.session = kleinanzeigen.NewSession(cookies)
@@ -167,6 +171,7 @@ func (c *KleinanzeigenClient) run(ctx context.Context, done chan struct{}) {
 			return
 		case err == nil:
 			initial = false
+			c.fillDetails(ctx, 3)
 			wait = cfg.pollInterval
 			if !connected {
 				connected = true
@@ -237,6 +242,10 @@ func (c *KleinanzeigenClient) handleConversation(ctx context.Context, conv *klei
 	c.mu.Lock()
 	seen, known := c.lastSeen[conv.ID]
 	prev := c.convs[conv.ID]
+	// The inbox has no price; keep the one a conversation fetch brought.
+	if prev != nil && conv.AdPriceInEuroCent == nil {
+		conv.AdPriceInEuroCent = prev.AdPriceInEuroCent
+	}
 	c.convs[conv.ID] = conv
 	c.mu.Unlock()
 
@@ -260,6 +269,43 @@ func (c *KleinanzeigenClient) handleConversation(ctx context.Context, conv *klei
 	}
 }
 
+// fillDetails fetches a few conversations that have a room but whose price is
+// not known yet, so room topics fill in without a burst of requests.
+func (c *KleinanzeigenClient) fillDetails(ctx context.Context, n int) {
+	limit := c.config().ConversationLimit
+	c.mu.Lock()
+	type entry struct {
+		id   string
+		when time.Time
+	}
+	var todo []entry
+	for id, conv := range c.convs {
+		if !c.detailSeen[id] {
+			todo = append(todo, entry{id, conv.LastActivity()})
+		}
+	}
+	c.mu.Unlock()
+	// Newest first: those are the rooms that exist.
+	slices.SortFunc(todo, func(a, b entry) int { return b.when.Compare(a.when) })
+	if limit > 0 && len(todo) > limit {
+		todo = todo[:limit]
+	}
+	for _, e := range todo[:min(n, len(todo))] {
+		portal, err := c.UserLogin.Bridge.GetExistingPortalByKey(ctx, c.portalKey(e.id))
+		if err != nil || portal == nil || portal.MXID == "" {
+			c.mu.Lock()
+			c.detailSeen[e.id] = true // no room to update; the next message brings it
+			c.mu.Unlock()
+			continue
+		}
+		detail, err := c.session.GetConversation(ctx, e.id)
+		if err != nil {
+			return
+		}
+		c.rememberDetail(detail)
+	}
+}
+
 func (c *KleinanzeigenClient) setLastSeen(convID string, t time.Time) {
 	c.mu.Lock()
 	if t.After(c.lastSeen[convID]) {
@@ -280,6 +326,7 @@ func (c *KleinanzeigenClient) syncMessages(ctx context.Context, convID string, s
 	if err != nil {
 		return err
 	}
+	c.rememberDetail(detail)
 	newest := since
 	for i := range detail.Messages {
 		msg := &detail.Messages[i]
@@ -333,6 +380,32 @@ func (c *KleinanzeigenClient) queueResync(conv *kleinanzeigen.Conversation, crea
 	})
 }
 
+// rememberDetail takes what only a conversation fetch has (the ad price)
+// into the cached inbox entry and updates the room the first time and
+// whenever that changes it.
+func (c *KleinanzeigenClient) rememberDetail(detail *kleinanzeigen.Conversation) {
+	c.mu.Lock()
+	cached := c.convs[detail.ID]
+	first := !c.detailSeen[detail.ID]
+	c.detailSeen[detail.ID] = true
+	var info kleinanzeigen.Conversation
+	if cached != nil {
+		info = *cached
+	} else {
+		info = *detail
+	}
+	info.Messages = nil
+	if detail.AdPriceInEuroCent != nil {
+		info.AdPriceInEuroCent = detail.AdPriceInEuroCent
+	}
+	changed := cached != nil && cached.Price() != info.Price()
+	c.convs[detail.ID] = &info
+	c.mu.Unlock()
+	if cached != nil && (first || changed) {
+		c.queueResync(&info, false, time.Time{})
+	}
+}
+
 // sender maps a message author to a bridge sender. Kleinanzeigen's own
 // notices (payment and shipping) come from the bridge bot.
 func (c *KleinanzeigenClient) sender(conv *kleinanzeigen.Conversation, msg *kleinanzeigen.Message) bridgev2.EventSender {
@@ -365,12 +438,10 @@ func (c *KleinanzeigenClient) chatInfo(conv *kleinanzeigen.Conversation) *bridge
 	if otherName != "" {
 		name = otherName + " · " + conv.AdTitle
 	}
-	topic := roomTopic(conv)
 	roomType := database.RoomTypeDM
 	info := &bridgev2.ChatInfo{
-		Name:  &name,
-		Topic: &topic,
-		Type:  &roomType,
+		Name: &name,
+		Type: &roomType,
 		Members: &bridgev2.ChatMemberList{
 			IsFull:      true,
 			OtherUserID: networkid.UserID(otherID),
@@ -388,6 +459,15 @@ func (c *KleinanzeigenClient) chatInfo(conv *kleinanzeigen.Conversation) *bridge
 		},
 		CanBackfill:                true,
 		ExcludeChangesFromTimeline: true,
+	}
+	// The inbox has no prices. Until a conversation fetch brought it, the
+	// topic is left alone rather than set without the price.
+	c.mu.Lock()
+	priceKnown := c.detailSeen[conv.ID]
+	c.mu.Unlock()
+	if priceKnown || conv.AdPriceInEuroCent != nil || conv.AdPriceType == "FREE" || conv.AdPriceType == "GIVE_AWAY" {
+		topic := roomTopic(conv)
+		info.Topic = &topic
 	}
 	if img := conv.AdImageURL(); img != "" {
 		info.Avatar = &bridgev2.Avatar{
@@ -431,8 +511,10 @@ func (c *KleinanzeigenClient) GetChatInfo(ctx context.Context, portal *bridgev2.
 		if err != nil {
 			return nil, err
 		}
-		detail.Messages = nil
-		conv = detail
+		c.rememberDetail(detail)
+		c.mu.Lock()
+		conv = c.convs[convID]
+		c.mu.Unlock()
 	}
 	return c.chatInfo(conv), nil
 }

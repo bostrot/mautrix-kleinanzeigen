@@ -109,6 +109,7 @@ func (c *KleinanzeigenClient) HandleMatrixMessage(ctx context.Context, msg *brid
 	if err != nil {
 		return nil, fmt.Errorf("message sent, but reading it back failed: %w", err)
 	}
+	c.rememberDetail(detail)
 	sent := findSent(detail, c.selfID(), text, len(files), sentAt)
 	if sent == nil {
 		return nil, errors.New("message sent, but it did not show up in the conversation")

@@ -91,3 +91,7 @@ client that supports bridge logins (Sennit: Settings → Bridges → Kleinanzeig
 go test -tags goolm ./...
 air            # hot reload
 ```
+
+## License
+
+Apache-2.0, see [LICENSE](LICENSE).

@@ -1,8 +1,16 @@
-/tmp/
-logs/
+# Local bridge state: never commit
+config.yaml
+registration.yaml
 *.db
 *.db-shm
 *.db-wal
-config.yaml
-registration.yaml
+logs/
+*.log
 coverage.out
+coverage*.out
+run_test.sh
+.env*
+
+# Build output
+/mautrix-kleinanzeigen
+/tmp/

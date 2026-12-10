@@ -14,3 +14,10 @@ network:
     send_allowlist: []
     # MXC URI of the Kleinanzeigen icon, shown as the network icon.
     network_icon:
+    # Make the bridge invite-only: before a sign-in, ask this URL whether the
+    # Matrix account may use the bridge (POST {"matrix_user_id", "network"},
+    # answer {"allowed": true|false}). Empty url = no check. Existing logins
+    # are not affected.
+    login_check:
+        url:
+        token:

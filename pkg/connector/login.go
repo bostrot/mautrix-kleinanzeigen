@@ -39,7 +39,12 @@ func (k *KleinanzeigenConnector) GetLoginFlows() []bridgev2.LoginFlow {
 	}
 }
 
-func (k *KleinanzeigenConnector) CreateLogin(_ context.Context, user *bridgev2.User, flowID string) (bridgev2.LoginProcess, error) {
+func (k *KleinanzeigenConnector) CreateLogin(ctx context.Context, user *bridgev2.User, flowID string) (bridgev2.LoginProcess, error) {
+	if k.Config != nil {
+		if err := k.Config.LoginCheck.mayLogIn(ctx, user.MXID); err != nil {
+			return nil, err
+		}
+	}
 	switch flowID {
 	case flowBrowser:
 		return &BrowserLogin{main: k, user: user}, nil

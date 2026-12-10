@@ -40,6 +40,8 @@ type Config struct {
 	SendAllowlist []string `yaml:"send_allowlist"`
 	// NetworkIcon is an MXC URI shown as the network's icon.
 	NetworkIcon id.ContentURIString `yaml:"network_icon"`
+	// LoginCheck makes the bridge invite-only; see [LoginCheck].
+	LoginCheck LoginCheck `yaml:"login_check"`
 
 	pollInterval time.Duration
 	maxBackoff   time.Duration
@@ -59,6 +61,13 @@ conversation_limit: 30
 send_allowlist: []
 # MXC URI of the Kleinanzeigen icon, shown as the network icon.
 network_icon:
+# Make the bridge invite-only: before a sign-in, ask this URL whether the
+# Matrix account may use the bridge (POST {"matrix_user_id", "network"},
+# answer {"allowed": true|false}). Empty url = no check. Existing logins are
+# not affected.
+login_check:
+    url:
+    token:
 `
 
 func upgradeConfig(helper configupgrade.Helper) {
@@ -67,6 +76,8 @@ func upgradeConfig(helper configupgrade.Helper) {
 	helper.Copy(configupgrade.Int, "conversation_limit")
 	helper.Copy(configupgrade.List, "send_allowlist")
 	helper.Copy(configupgrade.Str|configupgrade.Null, "network_icon")
+	helper.Copy(configupgrade.Str|configupgrade.Null, "login_check", "url")
+	helper.Copy(configupgrade.Str|configupgrade.Null, "login_check", "token")
 }
 
 func (c *Config) parse() error {

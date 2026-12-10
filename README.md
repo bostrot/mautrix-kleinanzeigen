@@ -79,6 +79,12 @@ The network section (see `example-config.yaml`):
   conversations, by conversation ID, user ID or name of the other person; empty
   allows all
 - `network_icon`: MXC URI of the network icon
+- `login_check`: make the bridge invite-only. With `url` set, the bridge asks
+  that URL before every new sign-in whether the Matrix account may use it
+  (`POST {"matrix_user_id", "network": "kleinanzeigen"}`, `Authorization:
+  Bearer <token>`, answer `{"allowed": true|false}`); a "no", an error or no
+  answer refuses the sign-in. Existing logins are not affected. Empty `url`
+  (default) = no check
 
 ### Login
 

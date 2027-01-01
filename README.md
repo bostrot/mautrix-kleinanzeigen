@@ -98,6 +98,9 @@ go test -tags goolm ./...
 air            # hot reload
 ```
 
+## Chat
+Questions or ideas? Join the Matrix room for all bostrot projects: [#bostrot:matrix.aachen.dev](https://matrix.to/#/#bostrot:matrix.aachen.dev). Please report bugs as issues.
+
 ## License
 
 Apache-2.0, see [LICENSE](LICENSE).
